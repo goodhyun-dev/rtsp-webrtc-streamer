@@ -22,6 +22,15 @@ namespace RtspWebrtcStreamer.Services
 
         private Process _ff;
         private int _stopping;   // 0 = 동작 중, 1 = 정지 처리됨 (Interlocked)
+        private int _running;    // 1 = 시작 확인이 끝나 종료 감시 중
+
+        // 반복 송출 시 ffmpeg 재시작용
+        private string _ffExe;
+        private string _ffArgs;
+        private DateTime _ffStartedAt;
+        private int _quickFails;             // 금방 죽은 횟수 (연속)
+        private const int MaxQuickFails = 3;
+        private static readonly TimeSpan QuickFailWindow = TimeSpan.FromSeconds(10);
 
         public StreamRunner(StreamItem item, RtspServer server, Action<Action> ui, Action<string> log, Action ended)
         {
@@ -37,6 +46,8 @@ namespace RtspWebrtcStreamer.Services
         public async Task StartAsync(ServerSettings settings)
         {
             Interlocked.Exchange(ref _stopping, 0);
+            Interlocked.Exchange(ref _running, 0);
+            _quickFails = 0;
             SetState(StreamState.Starting, "");
             try
             {
@@ -64,8 +75,11 @@ namespace RtspWebrtcStreamer.Services
 
                 // 2) 동영상 publish
                 string publishUrl = $"rtsp://{_server.PublishUser}:{_server.PublishPass}@127.0.0.1:{active.RtspPort}/{_item.Name}";
-                var ff = StartFfmpeg(ffExe, BuildFfmpegArgs(publishUrl, active));
+                _ffExe = ffExe;
+                _ffArgs = BuildFfmpegArgs(publishUrl, active);
+                var ff = StartFfmpeg(_ffExe, _ffArgs);
                 _ff = ff;
+                _ffStartedAt = DateTime.Now;
 
                 // ffmpeg 가 바로 죽는지(코덱 문제 등) 잠깐 확인
                 await Task.Delay(1500);
@@ -73,9 +87,9 @@ namespace RtspWebrtcStreamer.Services
                 if (ff.HasExited)
                     throw new InvalidOperationException("ffmpeg 가 바로 종료되었습니다. 코덱 문제라면 '다시 인코딩'을 켜 보세요.");
 
-                ff.Exited += (s, e) => OnFfmpegExited((Process)s);
-                if (ff.HasExited)
-                    throw new InvalidOperationException("ffmpeg 가 예기치 않게 종료되었습니다. 로그를 확인하세요.");
+                // 여기부터 종료 감시 시작 (그 사이 죽었으면 직접 처리)
+                Interlocked.Exchange(ref _running, 1);
+                if (ff.HasExited) OnFfmpegExited(ff);
 
                 SetState(StreamState.Running, $"{DateTime.Now:HH:mm:ss}부터 송출");
                 _log("시작됨 → " + _item.RtspUrl + (active.WebRtcEnabled ? "  |  WebRTC " + _item.WebRtcUrl : ""));
@@ -177,6 +191,7 @@ namespace RtspWebrtcStreamer.Services
                 WorkingDirectory = Path.GetDirectoryName(exe) ?? ""
             };
             var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            p.Exited += (s, e) => OnFfmpegExited((Process)s);
             p.OutputDataReceived += (s, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) _log("[ffmpeg] " + e.Data); };
             p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) _log("[ffmpeg] " + e.Data); };
             p.Start();
@@ -188,10 +203,29 @@ namespace RtspWebrtcStreamer.Services
 
         private void OnFfmpegExited(Process p)
         {
-            if (Interlocked.Exchange(ref _stopping, 1) == 1) return;
+            if (Volatile.Read(ref _running) == 0) return;     // 시작 확인 중이면 StartAsync 가 처리
+            if (Volatile.Read(ref _stopping) == 1) return;
+            // 현재 프로세스의 종료만 한 번 처리 (이전 프로세스/중복 호출 무시)
+            if (Interlocked.CompareExchange(ref _ff, null, p) != p) return;
+
             int code;
             try { code = p.ExitCode; } catch { code = -1; }
-            KillFfmpeg();
+            try { p.Dispose(); } catch { }
+
+            // 반복 송출: 파일 끝/루프 경계에서 ffmpeg 가 죽어도 처음부터 다시 띄움
+            if (_item.SourceType == SourceType.File && _item.Loop)
+            {
+                _quickFails = (DateTime.Now - _ffStartedAt) < QuickFailWindow ? _quickFails + 1 : 0;
+                if (_quickFails < MaxQuickFails)
+                {
+                    _log($"ffmpeg 가 종료되었습니다 (code {code}). 처음부터 다시 송출합니다.");
+                    _ = RestartFfmpegAsync();
+                    return;
+                }
+                _log($"ffmpeg 가 연속으로 바로 종료되어 재시작을 멈춥니다.");
+            }
+
+            if (Interlocked.Exchange(ref _stopping, 1) == 1) return;
 
             if (code == 0 && !_item.Loop)
             {
@@ -204,6 +238,30 @@ namespace RtspWebrtcStreamer.Services
                 _log($"ffmpeg 가 종료되었습니다. (code {code})");
             }
             NotifyEnded();
+        }
+
+        private async Task RestartFfmpegAsync()
+        {
+            await Task.Delay(1000);
+            if (Volatile.Read(ref _stopping) == 1) return;
+            try
+            {
+                _ffStartedAt = DateTime.Now;
+                var ff = StartFfmpeg(_ffExe, _ffArgs);
+                Interlocked.Exchange(ref _ff, ff);
+                // 시작 직후 사용자가 정지했으면 정리
+                if (Volatile.Read(ref _stopping) == 1) { KillFfmpeg(); return; }
+                // Exited 가 _ff 지정 전에 발생했을 수 있음
+                if (ff.HasExited) OnFfmpegExited(ff);
+            }
+            catch (Exception ex)
+            {
+                if (Interlocked.Exchange(ref _stopping, 1) == 1) return;
+                KillFfmpeg();
+                SetState(StreamState.Error, "ffmpeg 재시작 실패: " + ex.Message);
+                _log("오류: ffmpeg 재시작 실패: " + ex.Message);
+                NotifyEnded();
+            }
         }
 
         private void NotifyEnded() => _ui(_ended);
